@@ -92,8 +92,7 @@ export default function Home() {
     // Обновляем графические данные
     const chartDataFromHistory = historyItem.positions.map((pos) => ({
       city: pos.city,
-      myPosition:
-        pos.pageRank === 1 ? pos.rank : (pos.pageRank - 1) * 100 + pos.rank,
+      myPosition: pos.pageRank === 1 ? pos.rank : (pos.pageRank - 1) * 100 + pos.rank,
       // В истории нет данных конкурента, используем заглушку
       competitorPosition:
         pos.competitorRank && pos.competitorPageRank

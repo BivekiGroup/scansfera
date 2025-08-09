@@ -172,8 +172,8 @@ export async function POST(req: NextRequest) {
               .filter(p => p.product.article === myArticleId)
               .map(p => {
                 // Вычисляем позицию на странице (примерно 30 товаров на страницу)
-              const page = p.page || Math.ceil((p.position || 1) / 30);
-              const positionOnPage = p.position ? ((p.position - 1) % 30) + 1 : null;
+              const page = p.page || Math.ceil((p.position || 1) / 100);
+              const positionOnPage = p.position ? ((p.position - 1) % 100) + 1 : null;
               
               return {
                 city: p.city,
@@ -188,8 +188,8 @@ export async function POST(req: NextRequest) {
             positions[competitorArticleId] = existingQuery.positions
               .filter(p => p.product.article === competitorArticleId)
               .map(p => {
-                const page = p.page || Math.ceil((p.position || 1) / 30);
-                const positionOnPage = p.position ? ((p.position - 1) % 30) + 1 : null;
+                const page = p.page || Math.ceil((p.position || 1) / 100);
+                const positionOnPage = p.position ? ((p.position - 1) % 100) + 1 : null;
                 
                 return {
                   city: p.city,
@@ -278,7 +278,7 @@ export async function POST(req: NextRequest) {
                 const position = posData.position;
 
                 if (position && position > 0) {
-                  const page = Math.ceil(position / 30);
+                  const page = Math.ceil(position / 100);
                 
                 await prisma.position.create({
                   data: {

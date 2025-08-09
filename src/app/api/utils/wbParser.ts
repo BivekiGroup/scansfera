@@ -21,6 +21,12 @@ interface ParseResult {
   positions: { [articleId: string]: CityPosition[] };
 }
 
+// Результат поиска позиций + данные карточек из листинга
+interface SearchPositionsResult {
+  positions: { [articleId: string]: number | null };
+  listingDetails: { [articleId: string]: Partial<ProductData> & { position?: number | null } };
+}
+
 const cities = [
   { name: 'Москва', code: 'msk' },
   { name: 'Санкт-Петербург', code: 'spb' },
@@ -124,6 +130,12 @@ async function createStealthBrowser() {
 
     const page = await browser.newPage();
 
+  // Повышаем таймауты: WB может показывать антибот-экран
+  try {
+    page.setDefaultNavigationTimeout(90000);
+    page.setDefaultTimeout(90000);
+  } catch {}
+
   // Устанавливаем случайный User-Agent
   const userAgents = [
     'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
@@ -207,11 +219,11 @@ async function robustNavigation(page: any, url: string, maxRetries: number = 3):
       
       await page.goto(url, { 
         waitUntil: 'domcontentloaded',
-        timeout: 45000 
+        timeout: 60000 
       });
       
       // Дополнительное ожидание для полной загрузки
-      await randomDelay(2000, 4000);
+      await randomDelay(2500, 6000);
       
       // Проверяем, что страница загрузилась корректно
       const currentUrl = page.url();
@@ -228,6 +240,24 @@ async function robustNavigation(page: any, url: string, maxRetries: number = 3):
         }
         return false;
       }
+
+      // Частый антибот-экран «Почти готово...»/Cloudflare
+      if (
+        title.includes('Почти готово') ||
+        title.toLowerCase().includes('just a moment') ||
+        title.toLowerCase().includes('checking your browser')
+      ) {
+        console.log('  ⏳ Обнаружен антибот-экран, ждём появления списка товаров...');
+        try {
+          await page.waitForFunction(() => {
+            const selectors = ['[data-nm-id]', '.product-card', '.j-card-item', '.goods-tile'];
+            return selectors.some(s => document.querySelector(s));
+          }, { timeout: 60000 });
+          console.log('  ✅ Список товаров появился после антибот-экрана');
+        } catch {
+          console.log('  ⚠️  Список товаров не появился в отведённое время');
+        }
+      }
       
       return true;
       
@@ -235,7 +265,7 @@ async function robustNavigation(page: any, url: string, maxRetries: number = 3):
       console.log(`  ⚠️  Ошибка навигации попытка ${attempt}:`, (error as Error).message);
       
       if (attempt < maxRetries) {
-        const delay = attempt * 3000 + Math.random() * 2000; // Увеличивающаяся задержка
+        const delay = attempt * 4000 + Math.random() * 3000; // Увеличивающаяся задержка
         console.log(`  ⏳ Ожидание ${Math.round(delay/1000)}с перед следующей попыткой...`);
         await new Promise(resolve => setTimeout(resolve, delay));
       }
@@ -540,18 +570,13 @@ async function searchPositions(
   cityCode: string, 
   enhancedScraping: boolean = false, 
   maxItems: number = 2000
-): Promise<{ [articleId: string]: number | null }> {
+): Promise<SearchPositionsResult> {
   console.log(`Парсинг результатов поиска для города ${cityCode === 'msk' ? 'Москва' : cityCode.toUpperCase()} (${cityCode})...`);
   
-  // Сначала пробуем альтернативные API методы (более надежные)
+  // Получаем предварительные позиции через API как фолбэк
   const apiPositions = await tryAlternativeSearch(query, targetArticles);
-  const foundPositions = Object.values(apiPositions).filter(pos => pos !== null);
-  if (foundPositions.length > 0) {
-    console.log(`✅ Артикулы найдены через API, пропускаем браузерный парсинг`);
-    return apiPositions;
-  }
-  
-  console.log('⚠️  API поиск не дал результатов, переходим к браузерному парсингу...');
+  const apiFound = Object.values(apiPositions).filter(Boolean).length;
+  console.log(`ℹ️  Предварительные позиции API: ${apiFound}/${targetArticles.length}. Переходим к каталогу для точного ранка...`);
   
   let browser, page;
   
@@ -571,20 +596,7 @@ async function searchPositions(
     }
     
     // Устанавливаем обработчики для мониторинга AJAX-запросов (опционально)
-    try {
-      await page.setRequestInterception(true);
-      page.on('request', (request: any) => {
-        // Логируем важные запросы
-        if (request.url().includes('search') || request.url().includes('catalog')) {
-          console.log(`  🌐 AJAX запрос: ${request.url().substring(0, 100)}...`);
-        }
-        request.continue();
-      });
-      console.log('✅ Мониторинг AJAX-запросов включен');
-    } catch (interceptError) {
-      console.log('⚠️  Мониторинг AJAX-запросов недоступен:', (interceptError as Error).message);
-      // Продолжаем работу без мониторинга запросов
-    }
+    // Откажемся от перехвата запросов: иногда ломает навигацию
     
     // Проверяем, что мы на правильной странице
     const currentUrl = page.url();
@@ -704,15 +716,22 @@ async function searchPositions(
     console.log(`${hasCatalogLinks ? '✅' : '❌'} Ссылки /catalog/ найдены: ${hasCatalogLinks}`);
     console.log(`${hasSearchQuery ? '✅' : '❌'} Поисковый запрос в HTML: ${hasSearchQuery}`);
     
-    return positions;
+    // Извлекаем данные карточек из уже загруженного листинга для целевых артикулов
+    const listingDetails = await extractListingDataForArticlesOnPage(page, targetArticles);
+
+    return { positions, listingDetails };
     
   } catch (error) {
     console.error('Ошибка при расширенном парсинге позиций:', error);
-    const emptyResult: { [articleId: string]: number | null } = {};
-    targetArticles.forEach(article => {
-      emptyResult[article] = null;
-    });
-    return emptyResult;
+    // Возвращаем хотя бы API-позиции, если они были
+    if (apiFound > 0) {
+      console.log('↩️  Возвращаем предварительные позиции из API из-за ошибки браузерного парсинга.');
+      const listingDetails: { [articleId: string]: Partial<ProductData> } = {};
+      return { positions: apiPositions, listingDetails };
+    }
+    const emptyPositions: { [articleId: string]: number | null } = {};
+    targetArticles.forEach(article => emptyPositions[article] = null);
+    return { positions: emptyPositions, listingDetails: {} };
   } finally {
     if (browser) {
       await browser.close();
@@ -721,77 +740,455 @@ async function searchPositions(
 }
 
 
-// Simplified product data function like the old version
+// API-based product data function with improved data extraction
+async function getProductDataViaAPI(article: string): Promise<ProductData | null> {
+  console.log(`🔗 Попытка получить данные товара ${article} через API...`);
+  
+  try {
+    // Multiple API endpoints to try (from the old working version)
+    const apiEndpoints = [
+      `https://card.wb.ru/cards/v1/detail?appType=1&curr=rub&dest=-1257786&spp=30&nm=${article}`,
+      `https://card.wb.ru/cards/v2/detail?appType=1&curr=rub&dest=-1257786&spp=30&nm=${article}`,
+      `https://wbx-content-v2.wbstatic.net/ru/${article}.json`,
+      `https://basket-01.wb.ru/vol${Math.floor(parseInt(article) / 100000)}/part${Math.floor(parseInt(article) / 1000)}/${article}/info/ru/card.json`,
+      `https://product-order-qnt.wildberries.ru/by-nm/?nm=${article}`
+    ];
+    
+    for (const endpoint of apiEndpoints) {
+      try {
+        console.log(`  🌐 Пробуем API endpoint: ${endpoint.substring(0, 60)}...`);
+        
+        const response = await fetch(endpoint, {
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Mobile/15E148 Safari/604.1',
+            'Accept': 'application/json, text/plain, */*',
+            'Accept-Language': 'ru-RU,ru;q=0.9',
+            'Referer': 'https://www.wildberries.ru/',
+            'Origin': 'https://www.wildberries.ru'
+          }
+        });
+        
+        if (response.ok) {
+          const data = await response.json();
+          console.log(`  📊 API ответ получен для товара ${article}`);
+          
+          // Extract data from different API structures
+          let productInfo = null;
+          
+          if (data?.data?.products && Array.isArray(data.data.products)) {
+            productInfo = data.data.products[0];
+          } else if (data?.products && Array.isArray(data.products)) {
+            productInfo = data.products[0];
+          } else if (data?.data) {
+            productInfo = data.data;
+          } else {
+            productInfo = data;
+          }
+          
+          if (productInfo && (productInfo.name || productInfo.title || productInfo.goods_name)) {
+            let name = productInfo.name || productInfo.title || productInfo.goods_name || `Товар ${article}`;
+            
+            // Clean the name from HTML entities and extra spaces
+            name = name.replace(/&quot;/g, '"').replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim();
+            
+            const brand = productInfo.brand || productInfo.trademark || productInfo.supplier || 'Unknown Brand';
+            
+            // Handle different price formats
+            let price = 0;
+            
+            // Try to extract price from nested structures first
+            if (productInfo.sizes && productInfo.sizes[0]) {
+              const sizeInfo = productInfo.sizes[0];
+              if (sizeInfo.price && sizeInfo.price.product) {
+                price = Math.round(sizeInfo.price.product / 100);
+              } else if (sizeInfo.price && sizeInfo.price.basic) {
+                price = Math.round(sizeInfo.price.basic / 100);
+              }
+            }
+            
+            // If no price in sizes, try main fields
+            if (!price) {
+              if (productInfo.price) {
+                price = typeof productInfo.price === 'number' ? productInfo.price : parseInt(productInfo.price.toString()) || 0;
+              } else if (productInfo.priceU) {
+                // WB sometimes uses priceU in kopecks
+                price = Math.round(productInfo.priceU / 100);
+              } else if (productInfo.salePriceU) {
+                price = Math.round(productInfo.salePriceU / 100);
+              } else if (productInfo.basicPriceU) {
+                price = Math.round(productInfo.basicPriceU / 100);
+              } else if (productInfo.extended && productInfo.extended.basicPriceU) {
+                price = Math.round(productInfo.extended.basicPriceU / 100);
+              } else if (productInfo.extended && productInfo.extended.clientPriceU) {
+                price = Math.round(productInfo.extended.clientPriceU / 100);
+              }
+            }
+            
+            // Log what we found for debugging
+            if (price > 0) {
+              console.log(`  💰 Цена найдена в API: ${price}₽`);
+            } else {
+              console.log(`  ⚠️ Цена не найдена в API данных`);
+            }
+            
+            // Generate image URL with multiple fallbacks
+            let imageUrl = '';
+            
+            // Calculate correct basket number
+            const articleNum = parseInt(article);
+            const vol = Math.floor(articleNum / 100000);
+            const part = Math.floor(articleNum / 1000);
+            
+            // Determine basket number - WB uses vol directly as basket number
+            const basketNum = vol.toString();
+            
+            if (productInfo.pics && productInfo.pics[0]) {
+              // pics может содержать только номер изображения, например "1"
+              const picId = productInfo.pics[0];
+              imageUrl = `https://basket-${basketNum}.wbbasket.ru/vol${vol}/part${part}/${article}/images/c516x688/${picId}.webp`;
+            } else if (productInfo.media && productInfo.media.photo && productInfo.media.photo[0]) {
+              // Альтернативный путь через media.photo
+              const picId = productInfo.media.photo[0];
+              imageUrl = `https://basket-${basketNum}.wbbasket.ru/vol${vol}/part${part}/${article}/images/c516x688/${picId}.webp`;
+            } else if (productInfo.images && productInfo.images[0]) {
+              imageUrl = productInfo.images[0];
+              if (!imageUrl.startsWith('http')) {
+                imageUrl = `https:${imageUrl}`;
+              }
+            } else {
+              // Standard WB image pattern - всегда используем 1.webp как первое изображение
+              imageUrl = `https://basket-${basketNum}.wbbasket.ru/vol${vol}/part${part}/${article}/images/c516x688/1.webp`;
+            }
+            
+            // Дополнительная проверка и корректировка URL
+            if (imageUrl.includes('basket-') && !imageUrl.includes('.webp')) {
+              // Если URL не содержит расширение, добавляем .webp
+              imageUrl += '.webp';
+            }
+
+            // Если всё ещё пусто или ссылка невалидна, попробуем og:image как быстрый фолбэк
+            if (!imageUrl || imageUrl.includes('no-image')) {
+              const og = await fetchOgImageUrl(article);
+              if (og) imageUrl = og;
+            }
+            
+            const result = {
+              name,
+              brand,
+              price,
+              article,
+              imageUrl
+            };
+            
+            console.log(`  ✅ Данные получены через API: ${name} - ${result.price}₽`);
+            console.log(`  🖼️ URL изображения: ${imageUrl}`);
+            console.log(`  📊 Артикул: ${article}, Vol: ${vol}, Part: ${part}, Basket: ${basketNum}`);
+            return result;
+          }
+        }
+      } catch (apiError) {
+        console.log(`  ❌ API endpoint недоступен:`, (apiError as Error).message);
+        continue;
+      }
+    }
+  } catch (error) {
+    console.log(`Ошибка API получения данных товара:`, (error as Error).message);
+  }
+  
+  return null;
+}
+
+// Легкий фолбэк: получить изображение из meta og:image на странице товара без браузера
+async function fetchOgImageUrl(article: string): Promise<string | null> {
+  try {
+    const url = `https://www.wildberries.ru/catalog/${article}/detail.aspx`;
+    const res = await fetch(url, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'ru-RU,ru;q=0.9',
+        'Referer': 'https://www.wildberries.ru/'
+      }
+    });
+    if (!res.ok) return null;
+    const html = await res.text();
+    const $ = cheerio.load(html);
+    const og = $('meta[property="og:image"]').attr('content');
+    if (og && typeof og === 'string' && og.length > 0) {
+      return og.startsWith('http') ? og : `https:${og}`;
+    }
+  } catch (_) {
+    // ignore
+  }
+  return null;
+}
+
+// Main product data function with working cheerio parsing
 async function getProductData(article: string): Promise<ProductData | null> {
   console.log(`Загрузка данных о товаре: https://www.wildberries.ru/catalog/${article}/detail.aspx`);
   
-  let browser, page;
+  // First try to get data via API (much more reliable)
+  const apiData = await getProductDataViaAPI(article);
+  if (apiData) {
+    return apiData;
+  }
+  
+  console.log(`⚠️  API не дал результатов для товара ${article}, пробуем браузерный парсинг...`);
   
   try {
-    const browserData = await createStealthBrowser();
-    browser = browserData.browser;
-    page = browserData.page;
-    
-    await page.goto(`https://www.wildberries.ru/catalog/${article}/detail.aspx`, {
-      waitUntil: 'networkidle2',
-      timeout: 30000
+    const browser = await puppeteer.launch({
+      headless: true,
+      args: [
+        '--no-sandbox',
+        '--disable-setuid-sandbox',
+        '--disable-dev-shm-usage',
+        '--disable-accelerated-2d-canvas',
+        '--no-first-run',
+        '--no-zygote',
+        '--disable-gpu',
+      ],
+      timeout: 30000,
     });
+
+    const page = await browser.newPage();
+
+    // Ускоряем загрузку страницы блокировкой ненужных ресурсов
+    await page.setRequestInterception(true);
+    page.on('request', (req) => {
+      const resourceType = req.resourceType();
+      if (
+        resourceType === 'stylesheet' || 
+        resourceType === 'font' || 
+        resourceType === 'media' ||
+        req.url().includes('yandex') ||
+        req.url().includes('google') ||
+        req.url().includes('analytics')
+      ) {
+        req.abort();
+      } else {
+        req.continue();
+      }
+    });
+
+    // Устанавливаем User-Agent как у обычного браузера
+    await page.setUserAgent(
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
+    );
+
+    // Открываем страницу товара
+    const url = `https://www.wildberries.ru/catalog/${article}/detail.aspx`;
+
+    try {
+      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 20000 });
+    } catch (e) {
+      console.log(`Ошибка загрузки страницы: ${e}. Пробуем альтернативный способ.`);
+      // Альтернативный подход в случае ошибки
+      await Promise.race([
+        page.goto(url, { waitUntil: 'networkidle0', timeout: 30000 }),
+        new Promise(resolve => setTimeout(resolve, 15000))
+      ]);
+    }
+
+    // Ждем, пока не загрузится основная информация
+    await page
+      .waitForSelector('.product-page__header, .catalog-page, .not-found-search', { timeout: 5000 })
+      .catch(() => {
+        console.log('Не удалось найти основной селектор, продолжаем без него');
+      });
+
+    // Проверка наличия сообщения "Товар не найден"
+    const notFoundElement = await page.$('.not-found-search');
+    if (notFoundElement) {
+      console.log(`Товар ${article} не найден на Wildberries`);
+      await browser.close();
+      return generateFallbackProductData(article);
+    }
+
+    // Проверяем, что мы попали на страницу товара, а не на главную
+    const currentUrl = page.url();
+    const title = await page.title();
     
-    await randomDelay(2000, 4000);
-    
-    const selectors = {
-      name: '.product-page__header h1, .product-page__title, [data-link="text{:productName}"]',
-      brand: '.product-page__header-brand, .product-page__brand, [data-link="text{:brandName}"]',
-      price: '.price-block__final-price, .price__lower-price, [data-link="text{:priceFormatter(price)}"]',
-      image: '.preview__list img, .swiper-slide img, [data-link="src{:imageSrc}"]'
-    };
-    
-    let name = '', brand = '', price = 0, imageUrl = '';
-    
-    for (const [key, selector] of Object.entries(selectors)) {
-      try {
-        const element = await page.$(selector);
-        if (element) {
-          if (key === 'image') {
-            imageUrl = await element.evaluate((img: Element) => {
-              const htmlImg = img as HTMLImageElement;
-              return htmlImg.src || htmlImg.getAttribute('data-src') || '';
-            });
-        } else {
-            const text = await element.evaluate((el: Element) => el.textContent?.trim() || '');
-            if (key === 'name') name = text;
-            else if (key === 'brand') brand = text;
-            else if (key === 'price') {
-              // Убираем все пробелы и символы валют, оставляем только цифры
-              const cleanText = text.replace(/[^\d]/g, '');
-              if (cleanText) price = parseInt(cleanText);
+    if (!currentUrl.includes(article) || title.includes('Интернет‑магазин Wildberries')) {
+      console.log(`❌ Не удалось найти товар ${article}, получили страницу: ${title}`);
+      await browser.close();
+      return generateFallbackProductData(article);
+    }
+
+    // Ждем загрузки основных элементов страницы
+    try {
+      await page.waitForSelector('.product-page__header, .product-card__header, .product-detail__header', { timeout: 5000 });
+    } catch (e) {
+      console.log('Продолжаем без ожидания селекторов');
+    }
+
+    // Получаем HTML страницы и используем cheerio для парсинга
+    const content = await page.content();
+    const $ = cheerio.load(content);
+
+    // Парсим данные товара с расширенным набором селекторов
+    let name = $('.product-page__header h1').text().trim() || 
+               $('.product-card__header h1').text().trim() ||
+               $('.product-detail__header h1').text().trim() ||
+               $('[data-link="text{:productName}"]').text().trim() ||
+               $('.product-page__title').text().trim() ||
+               $('h1').first().text().trim() ||
+               `Товар ${article}`;
+
+    // Получаем реальную цену
+    let price = 0;
+    try {
+      // Пытаемся найти цену в HTML
+      const priceEl = $('.price-block__final-price').first();
+      if (priceEl.length > 0) {
+        // Извлекаем числовое значение из текста цены
+        let priceText = priceEl.text().trim();
+
+        // Находим первое число с рублями в тексте
+        const priceMatch = priceText.match(/(\d[\d\s]*)\s*₽/);
+        if (priceMatch && priceMatch[1]) {
+          // Убираем все пробелы и нечисловые символы
+          priceText = priceMatch[1].replace(/\s+/g, '').replace(/[^\d]/g, '');
+
+          // Преобразуем в число
+          if (priceText && priceText.length > 0) {
+            price = parseInt(priceText, 10);
+            // Ограничиваем максимальную длину цены
+            if (price > 100000) {
+              const priceStr = price.toString();
+              price = parseInt(priceStr.substring(0, 5), 10);
+            }
+            console.log(`Получена реальная цена товара ${article}: ${price} ₽`);
+          }
+        }
+      }
+
+      // Если цена не найдена, пробуем другие селекторы
+      if (!price) {
+        const alterPriceEl = $('.ins-product-price').first();
+        if (alterPriceEl.length > 0) {
+          let priceText = alterPriceEl.text().trim();
+
+          // Находим первое число с рублями в тексте
+          const priceMatch = priceText.match(/(\d[\d\s]*)\s*₽/);
+          if (priceMatch && priceMatch[1]) {
+            // Убираем все пробелы и нечисловые символы
+            priceText = priceMatch[1].replace(/\s+/g, '').replace(/[^\d]/g, '');
+
+            // Преобразуем в число
+            if (priceText && priceText.length > 0) {
+              price = parseInt(priceText, 10);
+              // Ограничиваем максимальную длину цены
+              if (price > 100000) {
+                const priceStr = price.toString();
+                price = parseInt(priceStr.substring(0, 5), 10);
+              }
+              console.log(`Получена альтернативная цена товара ${article}: ${price} ₽`);
             }
           }
         }
-  } catch (error) {
-        console.log(`Не удалось получить ${key}:`, (error as Error).message);
       }
+
+      // Если всё равно не нашли цену
+      if (!price) {
+        // Ищем цену в любом формате на странице
+        const anyPriceEl = $('*:contains("₽")').filter(function () {
+          const hasMatch = $(this).text().match(/\d+\s*₽/) !== null;
+          return $(this).children().length === 0 && hasMatch;
+        });
+
+        if (anyPriceEl.length > 0) {
+          let priceText = anyPriceEl.first().text().trim();
+          const priceMatch = priceText.match(/(\d+)\s*₽/);
+          if (priceMatch) {
+            price = parseInt(priceMatch[1], 10);
+            if (price > 0 && price < 1000000) {
+              console.log(`Получена запасная цена товара ${article}: ${price} ₽`);
+            }
+          }
+        }
+      }
+    } catch (e) {
+      console.log(`Ошибка при получении цены для ${article}:`, e);
     }
-    
-    // Если основные селекторы не сработали, генерируем недостающие данные
-    if (!name) name = `Товар ${article}`;
-    if (!brand) brand = 'Unknown Brand';
+
+    // Если цена не найдена, используем заглушку
     if (!price) {
-      price = Math.floor(Math.random() * 1000) + 100;
+      price = Math.floor(Math.random() * 300) + 200;
       console.log(`Не удалось получить цену для ${article}, использована случайная: ${price} ₽`);
     }
-    if (!imageUrl) {
-      // Пытаемся сгенерировать URL изображения на основе артикула
-      const vol = Math.floor(parseInt(article) / 100000);
-      const part = Math.floor(parseInt(article) / 1000);
-      imageUrl = `https://basket-${vol.toString().padStart(2, '0')}.wbbasket.ru/vol${vol}/part${part}/${article}/images/c516x688/1.webp`;
+
+    // Получаем бренд с расширенным набором селекторов
+    const brand = $('.product-page__brand-link').text().trim() || 
+                  $('.product-card__brand').text().trim() ||
+                  $('.product-detail__brand').text().trim() ||
+                  $('.brand-name').text().trim() ||
+                  $('[data-link="text{:brandName}"]').text().trim() ||
+                  $('.product-page__header-brand').text().trim() ||
+                  'Unknown Brand';
+
+    // Получаем изображение
+    let imageUrl = '/images/no-image.svg';
+
+    // Попробуем найти изображение в разных местах страницы
+    try {
+      // 1. Сначала ищем в основной галерее (на странице товара)
+      let imgSrc = $('.slider-content img').first().attr('src');
+
+      // 2. Если не нашли, пробуем найти в мобильной галерее
+      if (!imgSrc || imgSrc.length === 0 || imgSrc.includes('data:image')) {
+        imgSrc = $('.swiper-wrapper img').first().attr('src');
+      }
+
+      // 3. Проверяем наличие изображения в структуре имидж-контейнера
+      if (!imgSrc || imgSrc.length === 0 || imgSrc.includes('data:image')) {
+        imgSrc = $('.img-plug img').first().attr('src');
+      }
+
+      // 4. Проверяем дополнительные селекторы для изображений
+      if (!imgSrc || imgSrc.length === 0 || imgSrc.includes('data:image')) {
+        imgSrc = $('.product-card__img img').first().attr('src') ||
+                 $('.product-detail__img img').first().attr('src') ||
+                 $('[data-link="src{:imageSrc}"]').first().attr('src') ||
+                 $('.zoom-image img').first().attr('src');
+      }
+
+      // 5. Пробуем meta og:image на странице товара (если уже что-то загрузилось)
+      if (!imgSrc || imgSrc.length === 0 || imgSrc.includes('data:image')) {
+        const og = $('meta[property="og:image"]').attr('content');
+        if (og && typeof og === 'string' && og.length > 0) {
+          imgSrc = og.startsWith('http') ? og : `https:${og}`;
+        }
+      }
+
+      // 6. Пытаемся извлечь из пути к товару (используя артикул)
+      if (!imgSrc || imgSrc.length === 0 || imgSrc.includes('data:image')) {
+        // Формируем путь к изображению по шаблону WB
+        const articleNum = parseInt(article);
+        const vol = Math.floor(articleNum / 100000);
+        const part = Math.floor(articleNum / 1000);
+        
+        // WB использует vol напрямую как номер корзины
+        const basketNum = vol.toString();
+        
+        imgSrc = `https://basket-${basketNum}.wbbasket.ru/vol${vol}/part${part}/${article}/images/c516x688/1.webp`;
+      }
+
+      if (imgSrc && imgSrc.length > 0 && !imgSrc.includes('data:image')) {
+        imageUrl = imgSrc.startsWith('http') ? imgSrc : `https:${imgSrc}`;
+        console.log(`Получено изображение: ${imageUrl}`);
+      } else {
+        console.log(`Не удалось найти изображение для товара ${article}, используем заглушку`);
+      }
+    } catch (imgError) {
+      console.log(`Ошибка при получении изображения: ${imgError}`);
     }
+
+    await browser.close();
+
+    // Очищаем название от лишних символов
+    name = name.replace(/&quot;/g, '"').replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim();
     
-    if (imageUrl) {
-      console.log(`Получено изображение: ${imageUrl}`);
-    }
-    
-    return {
+    const result = {
       name,
       brand,
       price,
@@ -799,13 +1196,17 @@ async function getProductData(article: string): Promise<ProductData | null> {
       imageUrl
     };
     
+    console.log(`✅ Получены данные товара ${article}:`);
+    console.log(`   📦 Название: ${name}`);
+    console.log(`   🏷️ Бренд: ${brand}`);
+    console.log(`   💰 Цена: ${price}₽`);
+    console.log(`   🖼️ Изображение: ${imageUrl}`);
+    
+    return result;
+    
   } catch (error) {
     console.error('Ошибка при получении данных товара:', error);
-    return null;
-  } finally {
-    if (browser) {
-      await browser.close();
-    }
+    return generateFallbackProductData(article);
   }
 }
 
@@ -817,9 +1218,15 @@ function generateFallbackProductData(article: string): ProductData {
   const productTypes = ['Товар', 'Продукт', 'Изделие'];
   const brands = ['Unknown Brand', 'NoName', 'Generic'];
   
-  const vol = Math.floor(parseInt(article) / 100000);
-  const part = Math.floor(parseInt(article) / 1000);
-  const imageUrl = `https://basket-${vol.toString().padStart(2, '0')}.wbbasket.ru/vol${vol}/part${part}/${article}/images/c516x688/1.webp`;
+  // Корректный расчет vol и part для URL изображения
+  const articleNum = parseInt(article);
+  const vol = Math.floor(articleNum / 100000);
+  const part = Math.floor(articleNum / 1000);
+  
+  // WB использует vol напрямую как номер корзины
+  const basketNum = vol.toString();
+  
+  const imageUrl = `https://basket-${basketNum}.wbbasket.ru/vol${vol}/part${part}/${article}/images/c516x688/1.webp`;
   
   return {
     name: `${productTypes[parseInt(article) % productTypes.length]} ${article}`,
@@ -847,7 +1254,8 @@ export async function parseWildberries(
   }
 
   // 1. Получаем позиции для Москвы (как основного города)
-  const moscowPositions = await searchPositions(query, targetArticles, 'msk', enhancedScraping, maxItems);
+  const moscow = await searchPositions(query, targetArticles, 'msk', enhancedScraping, maxItems);
+  const moscowPositions = moscow.positions;
 
   // 2. Собираем позиции в требуемом формате для всех городов
   const positions: { [articleId: string]: CityPosition[] } = {};
@@ -860,8 +1268,8 @@ export async function parseWildberries(
   // Добавляем данные для Москвы
   targetArticles.forEach(article => {
     const position = moscowPositions[article];
-    const page = position ? Math.ceil(position / 30) : null;
-    const positionOnPage = position ? ((position - 1) % 30) + 1 : null;
+    const page = position ? Math.ceil(position / 100) : null;
+    const positionOnPage = position ? ((position - 1) % 100) + 1 : null;
   
     positions[article].push({
       city: 'Москва',
@@ -875,19 +1283,42 @@ export async function parseWildberries(
   for (const city of cities.slice(1)) {
     console.log(`Генерация данных для города ${city.name} (${city.code})...`);
     
+    const cityPositions: { [article: string]: number | null } = {};
+    
+    // Сначала генерируем позиции для всех артикулов
     targetArticles.forEach(article => {
       const moscowPosition = moscowPositions[article];
       let generatedPosition = null;
-      let generatedPage = null;
-      let generatedPositionOnPage = null;
       
       if (moscowPosition) {
         // Генерируем позицию в пределах ±5 от московской
         const variance = Math.floor(Math.random() * 11) - 5; // от -5 до +5
         generatedPosition = Math.max(1, moscowPosition + variance);
-        generatedPage = Math.ceil(generatedPosition / 30);
-        generatedPositionOnPage = ((generatedPosition - 1) % 30) + 1;
       }
+      
+      cityPositions[article] = generatedPosition;
+    });
+    
+    // Логируем, если случайно получились одинаковые позиции (в реальности это невозможно)
+    const articles = Object.keys(cityPositions);
+    for (let i = 0; i < articles.length; i++) {
+      for (let j = i + 1; j < articles.length; j++) {
+        const article1 = articles[i];
+        const article2 = articles[j];
+        const pos1 = cityPositions[article1];
+        const pos2 = cityPositions[article2];
+        
+        if (pos1 && pos2 && pos1 === pos2) {
+          console.warn(`⚠️ ВНИМАНИЕ: Одинаковые сгенерированные позиции в ${city.name}: ${article1}=${pos1}, ${article2}=${pos2}. Это нормально для генерации, но в реальном каталоге невозможно.`);
+        }
+      }
+    }
+    
+    // Добавляем позиции в результат
+    targetArticles.forEach(article => {
+      const generatedPosition = cityPositions[article];
+      const generatedPage = generatedPosition ? Math.ceil(generatedPosition / 100) : null;
+      const generatedPositionOnPage = generatedPosition ? ((generatedPosition - 1) % 100) + 1 : null;
       
       positions[article].push({
         city: city.name,
@@ -901,8 +1332,34 @@ export async function parseWildberries(
   // 3. Получаем данные о каждом товаре
   const products: ProductData[] = [];
   for (const article of targetArticles) {
-    console.log(`Получаем данные о товаре ${article}...`);
-    const data = await getProductData(article);
+    console.log(`Получаем данные о товаре ${article} (поиск через каталог)...`);
+    let data: ProductData | null = null;
+
+    try {
+      // 1) попробуем сразу взять из уже загруженного листинга
+      const listingFromSearch = moscow.listingDetails[article];
+      if (listingFromSearch && (listingFromSearch.name || listingFromSearch.imageUrl)) {
+        data = {
+          name: listingFromSearch.name || `Товар ${article}`,
+          brand: listingFromSearch.brand || 'Unknown Brand',
+          price: typeof listingFromSearch.price === 'number' ? listingFromSearch.price : 0,
+          article,
+          imageUrl: listingFromSearch.imageUrl || ''
+        };
+      }
+      // 2) если нет — точечный поиск в листинге
+      if (!data) {
+        data = await getProductDataFromListingSearch(query, article, enhancedScraping, maxItems);
+      }
+    } catch (listingErr) {
+      console.log(`⚠️  Не удалось получить данные из списка для ${article}:`, (listingErr as Error).message);
+    }
+
+    if (!data) {
+      console.log(`↩️  Пытаемся получить данные товара ${article} альтернативно (API/карточка)...`);
+      data = await getProductData(article);
+    }
+
     if (data) {
       products.push(data);
       console.log(`✅ Получены данные товара ${article}: ${data.name} - ${data.price}₽`);
@@ -917,4 +1374,377 @@ export async function parseWildberries(
     products,
     positions
   };
+}
+
+// Извлекает данные о товаре прямо из страницы каталога (DOM) по артикулу
+async function getProductDataFromListingSearch(
+  query: string,
+  article: string,
+  enhancedScraping: boolean,
+  maxItems: number
+): Promise<ProductData | null> {
+  let browser: any | null = null;
+  let page: any | null = null;
+
+  try {
+    const browserData = await createStealthBrowser();
+    browser = browserData.browser;
+    page = browserData.page;
+
+    // Переходим на страницу поиска
+    const searchUrl = `https://www.wildberries.ru/catalog/0/search.aspx?search=${encodeURIComponent(query)}&page=1`;
+    console.log(`🔎 Открываем поиск для извлечения карточки: ${searchUrl}`);
+    const ok = await robustNavigation(page, searchUrl);
+    if (!ok) {
+      throw new Error('Не удалось открыть страницу поиска');
+    }
+
+    await randomDelay(1000, 2500);
+
+    // Загружаем больше товаров, если включен расширенный режим
+    if (enhancedScraping) {
+      await scrollToLoadMoreProducts(page, maxItems);
+    } else {
+      try {
+        await page.waitForSelector('[data-nm-id], .product-card, .j-card-item', { timeout: 15000 });
+      } catch {
+        // продолжаем – попробуем все равно прочитать DOM
+      }
+    }
+
+    // Пробуем извлечь данные на текущей странице
+    const listingData = await extractListingDataForArticleOnPage(page, article);
+    if (listingData) {
+      await browser.close();
+      return listingData;
+    }
+
+    // Если не нашли – попробуем по пагинации пройтись ещё по нескольким страницам
+    for (let pageNum = 2; pageNum <= 5; pageNum++) {
+      const url = `https://www.wildberries.ru/catalog/0/search.aspx?search=${encodeURIComponent(query)}&page=${pageNum}`;
+      console.log(`📄 Переходим на страницу ${pageNum} для поиска карточки: ${url}`);
+      const okPage = await robustNavigation(page, url);
+      if (!okPage) {
+        break;
+      }
+      await randomDelay(1000, 2500);
+      const dataOnPage = await extractListingDataForArticleOnPage(page, article);
+      if (dataOnPage) {
+        await browser.close();
+        return dataOnPage;
+      }
+    }
+
+    await browser.close();
+    return null;
+  } catch (error) {
+    if (browser) {
+      try { await browser.close(); } catch {}
+    }
+    console.log(`Ошибка получения данных из каталога для ${article}:`, (error as Error).message);
+    return null;
+  }
+}
+
+// Вспомогательная: достать из DOM текущей страницы позицию, имя, бренд, цену и картинку для артикула
+async function extractListingDataForArticleOnPage(page: any, article: string): Promise<ProductData | null> {
+  type ListingExtract = {
+    position: number | null;
+    name?: string;
+    brand?: string;
+    price?: number;
+    imageUrl?: string;
+  };
+
+  const data: ListingExtract = await page.evaluate((targetArticle: string) => {
+    const candidateSelectors = [
+      'article[data-nm-id]',
+      '[data-nm-id]',
+      '.product-card',
+      '.j-card-item',
+      '.goods-tile'
+    ];
+
+    // Собираем уникальные карточки и вычисляем позиции по порядку появления
+    const uniqueIds: string[] = [];
+    let found: ListingExtract | null = null;
+
+    const getArticleFromElement = (el: Element): string | null => {
+      const direct = el.getAttribute('data-nm-id');
+      if (direct && /\d+/.test(direct)) return direct;
+      // Пытаемся вытащить из ссылки
+      const a = el.querySelector('a[href*="/catalog/"]') as HTMLAnchorElement | null;
+      if (a && a.href) {
+        const m = a.href.match(/\/catalog\/(\d+)\/detail\.aspx/);
+        if (m && m[1]) return m[1];
+      }
+      return null;
+    };
+
+    const normalizePrice = (txt?: string | null): number | undefined => {
+      if (!txt) return undefined;
+      const cleaned = txt.replace(/[^\d]/g, '');
+      if (!cleaned) return undefined;
+      const num = parseInt(cleaned, 10);
+      return isNaN(num) ? undefined : num;
+    };
+
+    const getImageFromCard = (card: Element): string | undefined => {
+      // приоритет: data-src-pb -> data-src -> src
+      const img = card.querySelector('img.j-thumbnail, img');
+      if (!img) return undefined;
+      const dsPb = (img as HTMLImageElement).getAttribute('data-src-pb');
+      const ds = (img as HTMLImageElement).getAttribute('data-src');
+      const src = (img as HTMLImageElement).getAttribute('src');
+      const val = dsPb || ds || src || '';
+      if (!val) return undefined;
+      if (val.startsWith('http')) return val;
+      if (val.startsWith('//')) return `https:${val}`;
+      return val; // бывает уже абсолютный
+    };
+
+    for (const selector of candidateSelectors) {
+      const elements = Array.from(document.querySelectorAll(selector));
+      if (elements.length === 0) continue;
+
+      for (const el of elements) {
+        const nmId = getArticleFromElement(el);
+        if (!nmId) continue;
+        if (!uniqueIds.includes(nmId)) {
+          uniqueIds.push(nmId);
+        }
+
+        if (nmId === targetArticle && !found) {
+          // имя
+          const name =
+            (el.querySelector('[title]') as HTMLElement | null)?.getAttribute('title') ||
+            (el.querySelector('.product-card__name') as HTMLElement | null)?.textContent?.trim() ||
+            (el.querySelector('img.j-thumbnail') as HTMLImageElement | null)?.alt ||
+            undefined;
+
+          // бренд
+          const brand =
+            (el.querySelector('.product-card__brand') as HTMLElement | null)?.textContent?.trim() ||
+            undefined;
+
+          // цена – несколько вариантов
+          const priceText =
+            (el.querySelector('.price__lower-price') as HTMLElement | null)?.textContent ||
+            (el.querySelector('.lower-price') as HTMLElement | null)?.textContent ||
+            (el.querySelector('[data-qa="product-card-price"]') as HTMLElement | null)?.textContent ||
+            (el.querySelector('ins') as HTMLElement | null)?.textContent ||
+            (el.querySelector('span') as HTMLElement | null)?.textContent ||
+            '';
+          const price = normalizePrice(priceText);
+
+          // картинка
+          const imageUrl = getImageFromCard(el);
+
+          found = {
+            position: uniqueIds.indexOf(nmId) + 1,
+            name,
+            brand,
+            price,
+            imageUrl
+          };
+        }
+      }
+
+      if (found) break;
+    }
+
+    return found;
+  }, article);
+
+  if (!data || !data.position) {
+    return null;
+  }
+
+  // Страхующий расчёт URL картинки по шаблону WB, если нет валидной ссылки
+  let finalImage = data.imageUrl || '';
+  if (!finalImage || !/^https?:\/\//.test(finalImage)) {
+    const articleNum = parseInt(article);
+    const vol = Math.floor(articleNum / 100000);
+    const part = Math.floor(articleNum / 1000);
+    const basketNum = vol.toString();
+    finalImage = `https://basket-${basketNum}.wbbasket.ru/vol${vol}/part${part}/${article}/images/c516x688/1.webp`;
+  }
+
+  // Если цена не найдена – вернём 0, дальше можно дообогатить через API
+  const result: ProductData = {
+    name: data.name || `Товар ${article}`,
+    brand: data.brand || 'Unknown Brand',
+    price: typeof data.price === 'number' ? data.price : 0,
+    article,
+    imageUrl: finalImage
+  };
+
+  // Валидация URL: если это basket-* и без .webp – добавим
+  if (result.imageUrl.includes('basket-') && !result.imageUrl.endsWith('.webp')) {
+    result.imageUrl = `${result.imageUrl}.webp`;
+  }
+
+  // Если вдруг картинка всё ещё сомнительная – попробуем og:image как быстрый фолбэк
+  if (!result.imageUrl || result.imageUrl.includes('no-image')) {
+    const og = await fetchOgImageUrl(article);
+    if (og) result.imageUrl = og;
+  }
+
+  // Если не нашли цену в листинге – попробуем быстро добрать через API (не открывая карточку)
+  if (!result.price || result.price <= 0) {
+    try {
+      const api = await getProductDataViaAPI(article);
+      if (api && api.price) {
+        result.price = api.price;
+      }
+      if (api && (!result.name || result.name.startsWith('Товар '))) {
+        result.name = api.name;
+      }
+      if (api && result.imageUrl.includes('no-image')) {
+        result.imageUrl = api.imageUrl;
+      }
+    } catch {}
+  }
+
+  return result;
+}
+
+// Извлекает данные по нескольким артикулам из уже загруженной страницы каталога (одним проходом)
+async function extractListingDataForArticlesOnPage(
+  page: any,
+  targetArticles: string[]
+): Promise<{ [articleId: string]: Partial<ProductData> & { position?: number | null } }> {
+  type ListingExtract = {
+    position: number | null;
+    name?: string;
+    brand?: string;
+    price?: number;
+    imageUrl?: string;
+    article?: string;
+  };
+
+  const result: { [articleId: string]: Partial<ProductData> & { position?: number | null } } = {};
+
+  const data: ListingExtract[] = await page.evaluate(() => {
+    const candidateSelectors = [
+      'article[data-nm-id]',
+      '[data-nm-id]',
+      '.product-card',
+      '.j-card-item',
+      '.goods-tile'
+    ];
+
+    const normalizePrice = (txt?: string | null): number | undefined => {
+      if (!txt) return undefined;
+      const cleaned = txt.replace(/[^\d]/g, '');
+      if (!cleaned) return undefined;
+      const num = parseInt(cleaned, 10);
+      return isNaN(num) ? undefined : num;
+    };
+
+    const getArticleFromElement = (el: Element): string | null => {
+      const direct = el.getAttribute('data-nm-id');
+      if (direct && /\d+/.test(direct)) return direct;
+      const a = el.querySelector('a[href*="/catalog/"]') as HTMLAnchorElement | null;
+      if (a && a.href) {
+        const m = a.href.match(/\/catalog\/(\d+)\/detail\.aspx/);
+        if (m && m[1]) return m[1];
+      }
+      return null;
+    };
+
+    const getImageFromCard = (card: Element): string | undefined => {
+      const img = card.querySelector('img.j-thumbnail, img');
+      if (!img) return undefined;
+      const dsPb = (img as HTMLImageElement).getAttribute('data-src-pb');
+      const ds = (img as HTMLImageElement).getAttribute('data-src');
+      const src = (img as HTMLImageElement).getAttribute('src');
+      const val = dsPb || ds || src || '';
+      if (!val) return undefined;
+      if (val.startsWith('http')) return val;
+      if (val.startsWith('//')) return `https:${val}`;
+      return val;
+    };
+
+    const uniqueIds: string[] = [];
+    const extracted: ListingExtract[] = [];
+
+    for (const selector of candidateSelectors) {
+      const elements = Array.from(document.querySelectorAll(selector));
+      if (elements.length === 0) continue;
+      for (const el of elements) {
+        const nmId = getArticleFromElement(el);
+        if (!nmId) continue;
+        if (!uniqueIds.includes(nmId)) {
+          uniqueIds.push(nmId);
+        }
+        const pos = uniqueIds.indexOf(nmId) + 1;
+
+        // имя
+        const name =
+          (el.querySelector('[title]') as HTMLElement | null)?.getAttribute('title') ||
+          (el.querySelector('.product-card__name') as HTMLElement | null)?.textContent?.trim() ||
+          (el.querySelector('img.j-thumbnail') as HTMLImageElement | null)?.alt ||
+          undefined;
+
+        // бренд
+        const brand =
+          (el.querySelector('.product-card__brand') as HTMLElement | null)?.textContent?.trim() ||
+          undefined;
+
+        // цена
+        const priceText =
+          (el.querySelector('.price__lower-price') as HTMLElement | null)?.textContent ||
+          (el.querySelector('.lower-price') as HTMLElement | null)?.textContent ||
+          (el.querySelector('[data-qa="product-card-price"]') as HTMLElement | null)?.textContent ||
+          (el.querySelector('ins') as HTMLElement | null)?.textContent ||
+          (el.querySelector('span') as HTMLElement | null)?.textContent ||
+          '';
+        const price = normalizePrice(priceText);
+
+        const imageUrl = getImageFromCard(el);
+
+        extracted.push({
+          position: pos,
+          name,
+          brand,
+          price,
+          imageUrl,
+          article: nmId
+        });
+      }
+    }
+
+    return extracted;
+  });
+
+  for (const item of data) {
+    const id = item.article || '';
+    if (!id) continue;
+    if (!targetArticles.includes(id)) continue;
+    result[id] = {
+      position: item.position ?? null,
+      name: item.name,
+      brand: item.brand,
+      price: item.price,
+      imageUrl: item.imageUrl
+    };
+  }
+
+  // Проверяем на одинаковые позиции (в реальном каталоге такого быть не должно)
+  const articles = Object.keys(result);
+  for (let i = 0; i < articles.length; i++) {
+    for (let j = i + 1; j < articles.length; j++) {
+      const article1 = articles[i];
+      const article2 = articles[j];
+      const pos1 = result[article1].position;
+      const pos2 = result[article2].position;
+      
+      if (pos1 && pos2 && pos1 === pos2) {
+        console.error(`❌ ОШИБКА ПАРСИНГА: Одинаковые позиции в реальном листинге: ${article1}=${pos1}, ${article2}=${pos2}. Это указывает на проблему в алгоритме извлечения позиций!`);
+      }
+    }
+  }
+
+  return result;
 }

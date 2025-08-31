@@ -52,8 +52,9 @@ const PositionChart: React.FC<PositionChartProps> = ({
     if (!points || points.length === 0) return [];
 
     return points.map((item) => {
-      const myPos = item.myPosition > 0 ? item.myPosition : null;
-      const compPos = item.competitorPosition > 0 ? item.competitorPosition : null;
+      // Ограничиваем значения позиций максимум до 10 (0 = отсутствует)
+      const myPos = item.myPosition > 0 ? Math.min(item.myPosition, 10) : null;
+      const compPos = item.competitorPosition > 0 ? Math.min(item.competitorPosition, 10) : null;
       
       let color = '#8b5cf6'; // Purple default
       
@@ -128,6 +129,10 @@ const PositionChart: React.FC<PositionChartProps> = ({
               wickHigh = pos + 0.2;
               wickLow = Math.max(1, pos - 0.2);
             }
+
+            // Clamp wicks to [1, 10]
+            wickHigh = Math.min(Math.max(wickHigh, 1), 10);
+            wickLow = Math.min(Math.max(wickLow, 1), 10);
             
             // Конвертируем в пиксели
             const yWickHigh = chart.scales.y.getPixelForValue(wickHigh);
@@ -174,11 +179,14 @@ const PositionChart: React.FC<PositionChartProps> = ({
               const max = Math.max(item.myPosition, item.competitorPosition);
               const mid = (min + max) / 2;
               const bodySize = Math.max((max - min) * 0.6, 0.5); // Тело = 60% от диапазона
-              
-              return [mid - bodySize/2, mid + bodySize/2]; // Floating bar around middle
+              const low = Math.max(1, mid - bodySize/2);
+              const high = Math.min(10, mid + bodySize/2);
+              return { x: item.x, y: [low, high] }; // Floating bar around middle
             } else {
               const pos = item.myPosition || item.competitorPosition || 1;
-              return [pos - 0.25, pos + 0.25]; // Маленькое тело
+              const low = Math.max(1, pos - 0.25);
+              const high = Math.min(10, pos + 0.25);
+              return { x: item.x, y: [low, high] }; // Маленькое тело
             }
           }),
           backgroundColor: candlestickData.map(item => item.fill),
@@ -213,19 +221,16 @@ const PositionChart: React.FC<PositionChartProps> = ({
                 label: (context: any) => {
                   const dataIndex = context.dataIndex;
                   const item = candlestickData[dataIndex];
-                  
-                  let tooltip = [];
+                  const my = item.myPosition ?? '—';
+                  const comp = item.competitorPosition ?? '—';
+                  const lines = [
+                    `${myArticleId}: ${my}`,
+                    `${competitorArticleId}: ${comp}`,
+                  ];
                   if (item.myPosition && item.competitorPosition) {
-                    tooltip.push(`${myArticleId}: ${item.myPosition}`);
-                    tooltip.push(`${competitorArticleId}: ${item.competitorPosition}`);
-                    tooltip.push(`Диапазон: ${Math.min(item.myPosition, item.competitorPosition)} - ${Math.max(item.myPosition, item.competitorPosition)}`);
-                  } else if (item.myPosition) {
-                    tooltip.push(`Только ${myArticleId}: ${item.myPosition}`);
-                  } else if (item.competitorPosition) {
-                    tooltip.push(`Только ${competitorArticleId}: ${item.competitorPosition}`);
+                    lines.push(`Диапазон: ${Math.min(item.myPosition, item.competitorPosition)} - ${Math.max(item.myPosition, item.competitorPosition)}`);
                   }
-                  
-                  return tooltip;
+                  return lines;
                 }
               }
             }
@@ -241,8 +246,13 @@ const PositionChart: React.FC<PositionChartProps> = ({
                 color: '#e5e7eb'
               },
               ticks: {
-                color: '#6b7280'
+                color: '#6b7280',
+                stepSize: 1
               },
+              type: 'linear',
+              bounds: 'ticks',
+              min: 1,
+              max: 10,
               reverse: true // Инвертируем: 1 вверху, большие числа внизу
             },
             x: {
@@ -339,7 +349,7 @@ const PositionChart: React.FC<PositionChartProps> = ({
         />
       </motion.div>
 
-      {/* Минимальная легенда */}
+      {/* Минимальная легенда (без варианта "Один товар") */}
       <motion.div 
         initial={{ opacity: 0 }}
         animate={{ opacity: 1 }}
@@ -354,10 +364,6 @@ const PositionChart: React.FC<PositionChartProps> = ({
           <div className="flex items-center gap-1.5">
             <div className="w-3 h-2 bg-red-600 rounded-sm"></div>
             <span>{competitorArticleId || 'Конкурент'} лучше</span>
-          </div>
-          <div className="flex items-center gap-1.5">
-            <div className="w-3 h-2 bg-purple-500 rounded-sm"></div>
-            <span>Один товар</span>
           </div>
         </div>
       </motion.div>

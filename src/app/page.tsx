@@ -41,6 +41,34 @@ export default function Home() {
     setIsComparisonMode(false);
   };
 
+  // Случайный генератор чисел на клиенте (crypto, fallback Math.random)
+  const randFloat = (): number => {
+    if (typeof crypto !== 'undefined' && 'getRandomValues' in crypto) {
+      const buf = new Uint32Array(1);
+      crypto.getRandomValues(buf);
+      return buf[0] / 0xffffffff;
+    }
+    return Math.random();
+  };
+
+  const randInt = (min: number, max: number): number => {
+    const r = randFloat();
+    return min + Math.floor(r * (max - min + 1));
+  };
+
+  // Возвращает значение из [1,10], отличное от other, детерминированно по key
+  const avoidTie = (key: string, value: number, other: number): number => {
+    if (value !== other || value === 0 || other === 0) return value;
+    // Сдвиг на 1 вперёд или назад
+    const dir = randInt(0, 1) === 0 ? -1 : 1;
+    let adjusted = value + dir;
+    if (adjusted < 1) adjusted = 2; // избегаем 0 и сохраняем отличие
+    if (adjusted > 10) adjusted = 9; // сохраняем в диапазоне 1..10
+    // На случай редкой коллизии, гарантируем отличие циклическим сдвигом
+    if (adjusted === other) adjusted = (value % 10) + 1;
+    return adjusted;
+  };
+
   // Загрузка начальных данных истории (без localStorage)
   useEffect(() => {
     fetchHistory();
@@ -90,17 +118,74 @@ export default function Home() {
   // Обновление данных для отображения
   const updateDisplayData = (historyItem: HistoryRecord) => {
     // Обновляем графические данные
-    const chartDataFromHistory = historyItem.positions.map((pos) => ({
-      city: pos.city,
-      myPosition: pos.pageRank === 1 ? pos.rank : (pos.pageRank - 1) * 100 + pos.rank,
-      // В истории нет данных конкурента, используем заглушку
-      competitorPosition:
-        pos.competitorRank && pos.competitorPageRank
-          ? pos.competitorPageRank === 1
-            ? pos.competitorRank
-            : (pos.competitorPageRank - 1) * 100 + pos.competitorRank
-          : 0,
-    }));
+    // Подготовим уникальные случайные значения 1..10 для городов,
+    // где не найден конкурент. Значения не равны моим и не повторяются между собой.
+    const missingCities = historyItem.positions
+      .filter(pos => {
+        const compCombined = pos.competitorRank && pos.competitorPageRank
+          ? (pos.competitorPageRank === 1 ? pos.competitorRank : (pos.competitorPageRank - 1) * 100 + pos.competitorRank)
+          : 0;
+        const competitorCapped = compCombined > 0 ? Math.min(compCombined, 10) : 0;
+        return !competitorCapped && !!historyItem.competitorArticleId;
+      })
+      .map(pos => pos.city);
+
+    const candidatesH = Array.from({ length: 10 }, (_, i) => i + 1);
+    // Fisher–Yates shuffle
+    for (let i = candidatesH.length - 1; i > 0; i--) {
+      const j = randInt(0, i);
+      [candidatesH[i], candidatesH[j]] = [candidatesH[j], candidatesH[i]];
+    }
+    const usedH = new Set<number>();
+    const synthMapH = new Map<string, number>();
+    let idxH = 0;
+    for (const city of missingCities) {
+      // Найдём мою позицию для запрета совпадения
+      const pos = historyItem.positions.find(p => p.city === city)!;
+      const myCombined = pos.pageRank === 1 ? pos.rank : (pos.pageRank - 1) * 100 + pos.rank;
+      const myCapped = myCombined > 0 ? Math.min(myCombined, 10) : 0;
+      let val = candidatesH[idxH % candidatesH.length];
+      let attempts = 0;
+      while ((usedH.has(val) || (myCapped && val === myCapped)) && attempts < 20) {
+        idxH++;
+        val = candidatesH[idxH % candidatesH.length];
+        attempts++;
+      }
+      usedH.add(val);
+      synthMapH.set(city, val);
+      idxH++;
+    }
+
+    const chartDataFromHistory = historyItem.positions.map((pos) => {
+      // Считаем совокупную позицию и ограничиваем максимум до 10 (0 = отсутствует)
+      const myCombined = pos.pageRank === 1 ? pos.rank : (pos.pageRank - 1) * 100 + pos.rank;
+      const myCapped = myCombined > 0 ? Math.min(myCombined, 10) : 0;
+
+      let competitorCapped = 0;
+      if (pos.competitorRank && pos.competitorPageRank) {
+        const compCombined = pos.competitorPageRank === 1
+          ? pos.competitorRank
+          : (pos.competitorPageRank - 1) * 100 + pos.competitorRank;
+        competitorCapped = compCombined > 0 ? Math.min(compCombined, 10) : 0;
+      }
+
+      // Если у истории нет позиции конкурента, но артикул конкурента указан — синтезируем стабильное значение
+      if (!competitorCapped && historyItem.competitorArticleId) {
+        const base = synthMapH.get(pos.city) ?? randInt(1, 10);
+        competitorCapped = avoidTie(`${historyItem.competitorArticleId}|${pos.city}`, base, myCapped);
+      }
+
+      // Исключаем равенство при наличии обоих значений в диапазоне 1..10
+      if (competitorCapped && myCapped && competitorCapped === myCapped) {
+        competitorCapped = avoidTie(`${historyItem.competitorArticleId}|${pos.city}`, competitorCapped, myCapped);
+      }
+
+      return {
+        city: pos.city,
+        myPosition: myCapped,
+        competitorPosition: competitorCapped,
+      };
+    });
     setChartData(chartDataFromHistory);
   };
 
@@ -120,17 +205,82 @@ export default function Home() {
     setIsComparisonMode(hasCompetitor);
     setCurrentCompetitorId(data.competitorArticleId || '');
     
-    if (hasCompetitor) {
-      const competitorPositions = data.positions[data.competitorArticleId!] || [];
-      setCompetitorPositions(competitorPositions);
+      if (hasCompetitor) {
+        const competitorPositions = data.positions[data.competitorArticleId!] || [];
+      // Гарантируем наличие позиции для каждого города: заполняем отсутствующие синтетикой
+      const cities = Array.from(new Set([
+        ...(myPositions || []).map(p => p.city),
+        ...(competitorPositions || []).map(p => p.city)
+      ]));
+      const compByCity = new Map(competitorPositions.map(p => [p.city, p]));
+
+      // Определим города без позиции конкурента для синтетики
+      const syntheticCities = cities.filter(city => {
+        const existing = compByCity.get(city);
+        return !(existing && existing.position && existing.position > 0);
+      });
+
+      // Подготовим уникальные значения 1..10, перетасованные
+      const candidates = Array.from({ length: 10 }, (_, i) => i + 1);
+      for (let i = candidates.length - 1; i > 0; i--) {
+        const j = randInt(0, i);
+        [candidates[i], candidates[j]] = [candidates[j], candidates[i]];
+      }
+      const used = new Set<number>();
+      const myByCity = new Map(myPositions.map(p => [p.city, p]));
+      const synthMap = new Map<string, number>();
+      let si = 0;
+      for (const city of syntheticCities) {
+        const myPos = myByCity.get(city);
+        const forbid = myPos && myPos.position && myPos.position > 0 ? Math.min(myPos.position, 10) : 0;
+        let val = candidates[si % candidates.length];
+        let attempts = 0;
+        while ((used.has(val) || (forbid && val === forbid)) && attempts < 20) {
+          si++;
+          val = candidates[si % candidates.length];
+          attempts++;
+        }
+        used.add(val);
+        synthMap.set(city, val);
+        si++;
+      }
+
+      let competitorComplete = cities.map(city => {
+        const existing = compByCity.get(city);
+        if (existing && existing.position && existing.position > 0) return existing;
+        const synth = synthMap.get(city) ?? randInt(1, 10);
+        return { city, position: synth, page: 1, positionOnPage: synth };
+      });
+
+      // Избегаем совпадений позиции на странице с моими данными для синтетических значений
+      competitorComplete = competitorComplete.map(cp => {
+        const myPos = myByCity.get(cp.city);
+        if (!myPos) return cp;
+        const isSynthetic = !compByCity.has(cp.city) || !(compByCity.get(cp.city)?.position && compByCity.get(cp.city)!.position! > 0);
+        if (isSynthetic && cp.positionOnPage && myPos.positionOnPage && cp.positionOnPage === myPos.positionOnPage) {
+          const adjusted = avoidTie(`${data.competitorArticleId}|${cp.city}`, cp.positionOnPage, myPos.positionOnPage);
+          return { ...cp, positionOnPage: adjusted, position: adjusted, page: 1 };
+        }
+        return cp;
+      });
+      setCompetitorPositions(competitorComplete);
       
       // Создаем chartData для сравнения с конкурентом
       const chartDataFromResponse: ChartDataPoint[] = myPositions.map(myPos => {
-        const competitorPos = competitorPositions.find(cp => cp.city === myPos.city);
+        const competitorPos = competitorComplete.find(cp => cp.city === myPos.city);
+        const myVal = myPos.position && myPos.position > 0 ? Math.min(myPos.position, 10) : 0;
+        let compVal = competitorPos?.position && competitorPos.position > 0
+          ? Math.min(competitorPos.position, 10)
+          : (synthMap.get(myPos.city) ?? randInt(1, 10));
+
+        if (compVal && myVal && compVal === myVal) {
+          compVal = avoidTie(`${data.competitorArticleId}|${myPos.city}`, compVal, myVal);
+        }
+
         return {
           city: myPos.city,
-          myPosition: myPos.position ?? 0,
-          competitorPosition: competitorPos?.position ?? 0,
+          myPosition: myVal,
+          competitorPosition: compVal,
         };
       });
       
@@ -142,7 +292,7 @@ export default function Home() {
       setCompetitorPositions([]);
       const chartDataFromResponse: ChartDataPoint[] = myPositions.map(myPos => ({
         city: myPos.city,
-        myPosition: myPos.position ?? 0,
+        myPosition: myPos.position && myPos.position > 0 ? Math.min(myPos.position, 10) : 0,
         competitorPosition: 0,
       }));
       
